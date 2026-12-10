@@ -1,0 +1,678 @@
+from decimal import Decimal, InvalidOperation
+
+from django.db.models import Count, Q, Sum
+from django.shortcuts import get_object_or_404
+from django.utils.text import slugify
+from rest_framework.permissions import BasePermission, IsAuthenticated
+from rest_framework.response import Response
+from rest_framework.views import APIView
+from rest_framework import serializers
+
+from .models import (
+    Certificate,
+    CompanySettings,
+    Notification,
+    Order,
+    Payment,
+    Product,
+    Sale,
+    Task,
+    User,
+    UserTask,
+    Wallet,
+    Withdrawal,
+)
+from .serializers import ProductSerializer
+from .services import (
+    approve_payment,
+    approve_withdrawal,
+    credit_sale_wallet,
+    next_certificate_serial,
+    new_tracking,
+    notify,
+    reject_payment,
+    reject_withdrawal,
+    set_order_status,
+)
+
+
+class StaffOnly(BasePermission):
+    message = 'House staff only.'
+
+    def has_permission(self, request, view):
+        user = request.user
+        return bool(user and user.is_authenticated and user.is_staff)
+
+
+def search_q(qs, request, fields):
+    q = (request.query_params.get('q') or '').strip()
+    status = (request.query_params.get('status') or '').strip()
+    if q:
+        query = Q()
+        for field in fields:
+            query |= Q(**{f'{field}__icontains': q})
+        qs = qs.filter(query)
+    if status:
+        names = {field.name for field in qs.model._meta.fields}
+        if 'account_status' in names:
+            qs = qs.filter(account_status=status)
+        elif 'status' in names:
+            qs = qs.filter(status=status)
+    return qs
+
+
+def money(value):
+    if value is None:
+        return '0.00'
+    return str(value.quantize(Decimal('0.01')) if isinstance(value, Decimal) else Decimal(str(value)))
+
+
+class AdminWalletSerializer(serializers.ModelSerializer):
+    user_email = serializers.EmailField(source='user.email', read_only=True)
+    user_name = serializers.CharField(source='user.full_name', read_only=True)
+    user_id = serializers.IntegerField(source='user.id', read_only=True)
+
+    class Meta:
+        model = Wallet
+        fields = [
+            'id', 'user_id', 'user_email', 'user_name',
+            'balance', 'total_earned', 'total_withdrawn', 'reward',
+        ]
+
+
+class AdminMemberSerializer(serializers.ModelSerializer):
+    password = serializers.CharField(write_only=True, required=False, allow_blank=True)
+    wallet = AdminWalletSerializer(read_only=True)
+    referred_by_code = serializers.CharField(source='referred_by.referral_code', read_only=True)
+    referred_by_name = serializers.CharField(source='referred_by.full_name', read_only=True)
+    tier = ProductSerializer(source='selected_tier', read_only=True)
+    referral_count = serializers.SerializerMethodField()
+    order_count = serializers.SerializerMethodField()
+
+    def get_referral_count(self, obj):
+        return getattr(obj, 'referral_count', 0)
+
+    def get_order_count(self, obj):
+        return getattr(obj, 'order_count', 0)
+
+    class Meta:
+        model = User
+        fields = [
+            'id', 'full_name', 'email', 'phone', 'address', 'city',
+            'referral_code', 'referred_by', 'referred_by_code', 'referred_by_name',
+            'account_status', 'status_note', 'selected_tier', 'tier',
+            'notify_orders', 'notify_wallet', 'is_active', 'is_staff',
+            'date_joined', 'last_login', 'password', 'wallet',
+            'referral_count', 'order_count',
+        ]
+        read_only_fields = ['referral_code', 'date_joined', 'last_login']
+
+    def validate_email(self, value):
+        value = value.lower().strip()
+        qs = User.objects.filter(email=value)
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError('An account with this email already exists.')
+        return value
+
+    def create(self, validated):
+        password = validated.pop('password', '') or ''
+        user = User(**validated)
+        if password:
+            user.set_password(password)
+        else:
+            user.set_unusable_password()
+        user.save()
+        Wallet.objects.get_or_create(user=user)
+        return user
+
+    def update(self, instance, validated):
+        password = validated.pop('password', None)
+        previous_status = instance.account_status
+        for key, value in validated.items():
+            setattr(instance, key, value)
+        if password:
+            instance.set_password(password)
+        instance.save()
+        Wallet.objects.get_or_create(user=instance)
+        if previous_status != instance.account_status:
+            labels = dict(User._meta.get_field('account_status').choices)
+            notify(
+                instance,
+                'Account update',
+                f'Your house account is now {labels.get(instance.account_status, instance.account_status)}.',
+            )
+        return instance
+
+
+class AdminProductSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Product
+        fields = [
+            'id', 'name', 'slug', 'price', 'volume_ml', 'notes',
+            'description', 'sort_order', 'is_active',
+        ]
+        extra_kwargs = {'slug': {'required': False, 'allow_blank': True}}
+
+    def validate_slug(self, value):
+        value = slugify(value)
+        if not value:
+            return value
+        qs = Product.objects.filter(slug=value)
+        if self.instance:
+            qs = qs.exclude(pk=self.instance.pk)
+        if qs.exists():
+            raise serializers.ValidationError('That slug is already in use.')
+        return value
+
+    def create(self, validated):
+        if not validated.get('slug'):
+            validated['slug'] = slugify(validated['name'])
+        return super().create(validated)
+
+
+class AdminOrderSerializer(serializers.ModelSerializer):
+    status_label = serializers.CharField(source='get_status_display', read_only=True)
+    user_email = serializers.EmailField(source='user.email', read_only=True)
+    user_name = serializers.CharField(source='user.full_name', read_only=True)
+    product_slug = serializers.SlugField(source='product.slug', read_only=True)
+    payments = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Order
+        fields = [
+            'id', 'user', 'user_email', 'user_name', 'product', 'product_slug',
+            'product_name', 'volume_ml', 'amount', 'status', 'status_label',
+            'tracking_code', 'shipping_name', 'shipping_phone',
+            'shipping_address', 'shipping_city', 'created_at', 'updated_at',
+            'payments',
+        ]
+        read_only_fields = ['tracking_code', 'created_at', 'updated_at']
+
+    def get_payments(self, obj):
+        rows = obj.payments.all() if hasattr(obj, 'payments') else []
+        return AdminPaymentSerializer(rows, many=True, context=self.context).data
+
+    def create(self, validated):
+        product = validated['product']
+        user = validated['user']
+        validated.setdefault('product_name', product.name)
+        validated.setdefault('volume_ml', product.volume_ml)
+        validated.setdefault('amount', product.price)
+        validated.setdefault('tracking_code', new_tracking())
+        validated.setdefault('shipping_name', user.full_name)
+        validated.setdefault('shipping_phone', user.phone)
+        validated.setdefault('shipping_address', user.address)
+        validated.setdefault('shipping_city', user.city)
+        return super().create(validated)
+
+
+class AdminPaymentSerializer(serializers.ModelSerializer):
+    screenshot_url = serializers.SerializerMethodField()
+    order_code = serializers.CharField(source='order.tracking_code', read_only=True)
+    member_name = serializers.CharField(source='order.user.full_name', read_only=True)
+    member_email = serializers.EmailField(source='order.user.email', read_only=True)
+    amount = serializers.DecimalField(source='order.amount', max_digits=10, decimal_places=2, read_only=True)
+    product_name = serializers.CharField(source='order.product_name', read_only=True)
+
+    class Meta:
+        model = Payment
+        fields = [
+            'id', 'order', 'order_code', 'member_name', 'member_email',
+            'transaction_id', 'sender_number', 'sender_name', 'screenshot',
+            'screenshot_url', 'status', 'commission_paid', 'created_at',
+            'amount', 'product_name',
+        ]
+        extra_kwargs = {'screenshot': {'write_only': True, 'required': False}}
+
+    def get_screenshot_url(self, obj):
+        if not obj.screenshot:
+            return ''
+        request = self.context.get('request')
+        url = obj.screenshot.url
+        return request.build_absolute_uri(url) if request else url
+
+
+class AdminWithdrawalSerializer(serializers.ModelSerializer):
+    user_email = serializers.EmailField(source='user.email', read_only=True)
+    user_name = serializers.CharField(source='user.full_name', read_only=True)
+
+    class Meta:
+        model = Withdrawal
+        fields = [
+            'id', 'user', 'user_email', 'user_name', 'amount', 'bank_name',
+            'account_title', 'account_number', 'status', 'created_at',
+        ]
+        read_only_fields = ['created_at']
+
+
+class AdminSaleSerializer(serializers.ModelSerializer):
+    seller_email = serializers.EmailField(source='seller.email', read_only=True)
+    seller_name = serializers.CharField(source='seller.full_name', read_only=True)
+
+    class Meta:
+        model = Sale
+        fields = [
+            'id', 'seller', 'seller_email', 'seller_name', 'buyer_name',
+            'buyer_city', 'product_name', 'order_amount', 'commission', 'created_at',
+        ]
+        read_only_fields = ['created_at']
+
+
+class AdminTaskSerializer(serializers.ModelSerializer):
+    completions = serializers.SerializerMethodField()
+
+    class Meta:
+        model = Task
+        fields = ['id', 'code', 'title', 'detail', 'reward', 'sort_order', 'is_active', 'completions']
+        extra_kwargs = {'code': {'required': False, 'allow_blank': True}}
+
+    def get_completions(self, obj):
+        return getattr(obj, 'completions', 0)
+
+    def create(self, validated):
+        if not validated.get('code'):
+            validated['code'] = slugify(validated['title'])[:40]
+        return super().create(validated)
+
+
+class AdminCertificateSerializer(serializers.ModelSerializer):
+    user_email = serializers.EmailField(source='user.email', read_only=True)
+    user_name = serializers.CharField(source='user.full_name', read_only=True)
+
+    class Meta:
+        model = Certificate
+        fields = [
+            'id', 'user', 'user_email', 'user_name', 'holder_name',
+            'title', 'citation', 'issued_on', 'serial',
+        ]
+        extra_kwargs = {
+            'serial': {'required': False, 'allow_blank': True},
+            'holder_name': {'required': False, 'allow_blank': True},
+        }
+
+    def create(self, validated):
+        if not validated.get('serial'):
+            validated['serial'] = next_certificate_serial()
+        if not validated.get('holder_name') and validated.get('user'):
+            validated['holder_name'] = validated['user'].full_name or validated['user'].email
+        return super().create(validated)
+
+
+class AdminNotificationSerializer(serializers.ModelSerializer):
+    user_email = serializers.EmailField(source='user.email', read_only=True)
+    user_name = serializers.CharField(source='user.full_name', read_only=True)
+
+    class Meta:
+        model = Notification
+        fields = ['id', 'user', 'user_email', 'user_name', 'title', 'body', 'is_read', 'created_at']
+        read_only_fields = ['created_at']
+
+
+class AdminCompanySerializer(serializers.ModelSerializer):
+    class Meta:
+        model = CompanySettings
+        fields = [
+            'house_name', 'tagline',
+            'shop_kicker', 'shop_title', 'shop_aside', 'shop_lede',
+            'login_kicker', 'login_title', 'login_text',
+            'signup_kicker', 'signup_title', 'signup_text',
+            'payment_kicker', 'payment_title', 'payment_text',
+            'about_intro', 'about_network', 'step_transfer', 'step_dispatch',
+            'bank_name', 'account_number', 'account_holder', 'whatsapp',
+            'commission_rate', 'min_withdraw', 'demo_login',
+        ]
+
+
+class AdminOverviewView(APIView):
+    permission_classes = [IsAuthenticated, StaffOnly]
+
+    def get(self, request):
+        members = User.objects.all()
+        orders = Order.objects.all()
+        payments = Payment.objects.select_related('order__user')
+        withdrawals = Withdrawal.objects.select_related('user')
+        wallets = Wallet.objects.all()
+        sales = Sale.objects.all()
+        ctx = {'request': request}
+        return Response({
+            'stats': {
+                'members': members.count(),
+                'approved_members': members.filter(account_status='approved').count(),
+                'pending_review': members.filter(account_status='under_review').count(),
+                'pending_payment': members.filter(account_status='pending_payment').count(),
+                'orders': orders.count(),
+                'orders_packing': orders.filter(status__in=['approved', 'packed']).count(),
+                'pending_payments': payments.filter(status='submitted').count(),
+                'pending_withdrawals': withdrawals.filter(status='pending').count(),
+                'revenue': money(orders.exclude(status='rejected').aggregate(total=Sum('amount'))['total']),
+                'commission_paid': money(sales.aggregate(total=Sum('commission'))['total']),
+                'wallet_float': money(wallets.aggregate(total=Sum('balance'))['total']),
+                'products': Product.objects.count(),
+                'tasks': Task.objects.filter(is_active=True).count(),
+            },
+            'pending_payments': AdminPaymentSerializer(payments.filter(status='submitted')[:12], many=True, context=ctx).data,
+            'pending_withdrawals': AdminWithdrawalSerializer(withdrawals.filter(status='pending')[:12], many=True).data,
+            'recent_orders': AdminOrderSerializer(orders.select_related('user', 'product')[:8], many=True, context=ctx).data,
+            'recent_members': AdminMemberSerializer(
+                members.annotate(
+                    referral_count=Count('referrals', distinct=True),
+                    order_count=Count('orders', distinct=True),
+                )[:8],
+                many=True,
+            ).data,
+        })
+
+
+class AdminLookupsView(APIView):
+    permission_classes = [IsAuthenticated, StaffOnly]
+
+    def get(self, request):
+        members = User.objects.order_by('full_name', 'email').values('id', 'full_name', 'email', 'referral_code', 'account_status')
+        products = Product.objects.order_by('sort_order').values('id', 'name', 'slug', 'price', 'volume_ml', 'is_active')
+        tasks = Task.objects.order_by('sort_order').values('id', 'title', 'code', 'reward')
+        return Response({
+            'members': list(members),
+            'products': list(products),
+            'tasks': list(tasks),
+            'account_statuses': [{'value': k, 'label': v} for k, v in User._meta.get_field('account_status').choices],
+            'order_statuses': [{'value': k, 'label': v} for k, v in Order._meta.get_field('status').choices],
+            'payment_statuses': [{'value': k, 'label': v} for k, v in Payment._meta.get_field('status').choices],
+            'withdrawal_statuses': [{'value': k, 'label': v} for k, v in Withdrawal._meta.get_field('status').choices],
+        })
+
+
+class AdminCompanyView(APIView):
+    permission_classes = [IsAuthenticated, StaffOnly]
+
+    def get(self, request):
+        return Response(AdminCompanySerializer(CompanySettings.load()).data)
+
+    def patch(self, request):
+        company = CompanySettings.load()
+        serializer = AdminCompanySerializer(company, data=request.data, partial=True)
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)
+
+
+class CrudView(APIView):
+    permission_classes = [IsAuthenticated, StaffOnly]
+    model = None
+    serializer_class = None
+    search_fields = []
+    select_related = ()
+    prefetch_related = ()
+    annotate = None
+
+    def queryset(self, request):
+        qs = self.model.objects.all()
+        if self.select_related:
+            qs = qs.select_related(*self.select_related)
+        if self.prefetch_related:
+            qs = qs.prefetch_related(*self.prefetch_related)
+        if self.annotate:
+            qs = qs.annotate(**self.annotate())
+        return search_q(qs, request, self.search_fields)
+
+    def get(self, request, pk=None):
+        if pk:
+            obj = get_object_or_404(self.queryset(request), pk=pk)
+            return Response(self.serializer_class(obj, context={'request': request}).data)
+        rows = self.queryset(request)
+        return Response(self.serializer_class(rows, many=True, context={'request': request}).data)
+
+    def post(self, request, pk=None):
+        serializer = self.serializer_class(data=request.data, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data, status=201)
+
+    def patch(self, request, pk):
+        obj = get_object_or_404(self.model, pk=pk)
+        serializer = self.serializer_class(obj, data=request.data, partial=True, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+        serializer.save()
+        return Response(serializer.data)
+
+    def delete(self, request, pk):
+        obj = get_object_or_404(self.model, pk=pk)
+        obj.delete()
+        return Response({'ok': True})
+
+
+class AdminMemberView(CrudView):
+    model = User
+    serializer_class = AdminMemberSerializer
+    search_fields = ['email', 'full_name', 'phone', 'referral_code', 'city']
+    select_related = ('selected_tier', 'referred_by', 'wallet')
+
+    def annotate(self):
+        return {
+            'referral_count': Count('referrals', distinct=True),
+            'order_count': Count('orders', distinct=True),
+        }
+
+    def delete(self, request, pk):
+        obj = get_object_or_404(User, pk=pk)
+        if obj.pk == request.user.pk:
+            return Response({'detail': 'You cannot delete your own house account.'}, status=400)
+        if obj.is_superuser and User.objects.filter(is_superuser=True).count() <= 1:
+            return Response({'detail': 'The last superuser cannot be deleted.'}, status=400)
+        obj.delete()
+        return Response({'ok': True})
+
+
+class AdminProductView(CrudView):
+    model = Product
+    serializer_class = AdminProductSerializer
+    search_fields = ['name', 'slug', 'notes']
+
+
+class AdminOrderView(CrudView):
+    model = Order
+    serializer_class = AdminOrderSerializer
+    search_fields = ['tracking_code', 'user__email', 'user__full_name', 'product_name', 'shipping_city']
+    select_related = ('user', 'product')
+    prefetch_related = ('payments',)
+
+    def patch(self, request, pk):
+        obj = get_object_or_404(Order, pk=pk)
+        next_status = request.data.get('status')
+        payload = {k: v for k, v in request.data.items() if k != 'status'}
+        if payload:
+            serializer = self.serializer_class(obj, data=payload, partial=True, context={'request': request})
+            serializer.is_valid(raise_exception=True)
+            serializer.save()
+        if next_status and next_status != obj.status:
+            obj = set_order_status(pk, next_status)
+        obj = Order.objects.select_related('user', 'product').prefetch_related('payments').get(pk=pk)
+        return Response(self.serializer_class(obj, context={'request': request}).data)
+
+
+class AdminPaymentView(CrudView):
+    model = Payment
+    serializer_class = AdminPaymentSerializer
+    search_fields = ['transaction_id', 'sender_name', 'sender_number', 'order__tracking_code', 'order__user__email']
+    select_related = ('order__user',)
+
+
+class AdminPaymentApproveView(APIView):
+    permission_classes = [IsAuthenticated, StaffOnly]
+
+    def post(self, request, pk):
+        payment = approve_payment(pk)
+        if payment is None:
+            return Response({'detail': 'This payment is already approved.'}, status=400)
+        payment = Payment.objects.select_related('order__user').get(pk=pk)
+        return Response(AdminPaymentSerializer(payment, context={'request': request}).data)
+
+
+class AdminPaymentRejectView(APIView):
+    permission_classes = [IsAuthenticated, StaffOnly]
+
+    def post(self, request, pk):
+        payment = reject_payment(pk, request.data.get('note') or '')
+        payment = Payment.objects.select_related('order__user').get(pk=payment.pk)
+        return Response(AdminPaymentSerializer(payment, context={'request': request}).data)
+
+
+class AdminWithdrawalView(CrudView):
+    model = Withdrawal
+    serializer_class = AdminWithdrawalSerializer
+    search_fields = ['user__email', 'user__full_name', 'bank_name', 'account_title', 'account_number']
+    select_related = ('user',)
+
+
+class AdminWithdrawalApproveView(APIView):
+    permission_classes = [IsAuthenticated, StaffOnly]
+
+    def post(self, request, pk):
+        item = approve_withdrawal(pk)
+        if item is None:
+            return Response({'detail': 'Only pending withdrawals can be approved.'}, status=400)
+        return Response(AdminWithdrawalSerializer(item).data)
+
+
+class AdminWithdrawalRejectView(APIView):
+    permission_classes = [IsAuthenticated, StaffOnly]
+
+    def post(self, request, pk):
+        item = reject_withdrawal(pk)
+        if item is None:
+            return Response({'detail': 'Only pending withdrawals can be rejected.'}, status=400)
+        return Response(AdminWithdrawalSerializer(item).data)
+
+
+class AdminWalletView(CrudView):
+    model = Wallet
+    serializer_class = AdminWalletSerializer
+    search_fields = ['user__email', 'user__full_name']
+    select_related = ('user',)
+
+    def post(self, request, pk=None):
+        return Response({'detail': 'Wallets are created with members.'}, status=400)
+
+    def patch(self, request, pk):
+        wallet = get_object_or_404(Wallet.objects.select_related('user'), pk=pk)
+        note = (request.data.get('note') or '').strip()
+        adjust = request.data.get('adjust_balance')
+        adjust_reward = request.data.get('adjust_reward')
+        with_fields = []
+        if adjust not in (None, ''):
+            try:
+                delta = Decimal(str(adjust)).quantize(Decimal('0.01'))
+            except (InvalidOperation, TypeError):
+                return Response({'detail': 'Enter a valid balance adjustment.'}, status=400)
+            wallet.balance += delta
+            if wallet.balance < 0:
+                wallet.balance = Decimal('0.00')
+            with_fields.append('balance')
+            if note:
+                notify(wallet.user, 'Pocket update', note)
+            else:
+                notify(wallet.user, 'Pocket update', f'The house adjusted your current balance by PKR {delta}.')
+        if adjust_reward not in (None, ''):
+            try:
+                delta = Decimal(str(adjust_reward)).quantize(Decimal('0.01'))
+            except (InvalidOperation, TypeError):
+                return Response({'detail': 'Enter a valid reward adjustment.'}, status=400)
+            wallet.reward += delta
+            if wallet.reward < 0:
+                wallet.reward = Decimal('0.00')
+            with_fields.append('reward')
+        payload = {k: v for k, v in request.data.items() if k in ('balance', 'total_earned', 'total_withdrawn', 'reward')}
+        if payload:
+            serializer = self.serializer_class(wallet, data=payload, partial=True)
+            serializer.is_valid(raise_exception=True)
+            serializer.save()
+            wallet.refresh_from_db()
+        elif with_fields:
+            wallet.save(update_fields=with_fields)
+        return Response(self.serializer_class(wallet).data)
+
+    def delete(self, request, pk):
+        return Response({'detail': 'Wallets stay with the member account.'}, status=400)
+
+
+class AdminSaleView(CrudView):
+    model = Sale
+    serializer_class = AdminSaleSerializer
+    search_fields = ['seller__email', 'seller__full_name', 'buyer_name', 'buyer_city', 'product_name']
+    select_related = ('seller',)
+
+    def post(self, request, pk=None):
+        serializer = self.serializer_class(data=request.data, context={'request': request})
+        serializer.is_valid(raise_exception=True)
+        sale = serializer.save()
+        if str(request.data.get('credit_wallet', True)).lower() not in ('false', '0', 'no'):
+            credit_sale_wallet(sale)
+            notify(
+                sale.seller,
+                'Referral sale',
+                f'{sale.buyer_name} · {sale.product_name}. PKR {sale.commission} was added to your pocket.',
+            )
+        return Response(self.serializer_class(sale).data, status=201)
+
+
+class AdminTaskView(CrudView):
+    model = Task
+    serializer_class = AdminTaskSerializer
+    search_fields = ['title', 'code', 'detail']
+
+    def annotate(self):
+        return {'completions': Count('progress', filter=Q(progress__completed=True))}
+
+
+class AdminCertificateView(CrudView):
+    model = Certificate
+    serializer_class = AdminCertificateSerializer
+    search_fields = ['serial', 'holder_name', 'title', 'user__email']
+    select_related = ('user',)
+
+
+class AdminNotificationView(CrudView):
+    model = Notification
+    serializer_class = AdminNotificationSerializer
+    search_fields = ['title', 'body', 'user__email', 'user__full_name']
+    select_related = ('user',)
+
+
+class AdminBroadcastView(APIView):
+    permission_classes = [IsAuthenticated, StaffOnly]
+
+    def post(self, request):
+        title = (request.data.get('title') or '').strip()
+        body = (request.data.get('body') or '').strip()
+        audience = (request.data.get('audience') or 'approved').strip()
+        if len(title) < 2 or len(body) < 2:
+            return Response({'detail': 'Enter a title and a message.'}, status=400)
+        members = User.objects.filter(is_active=True)
+        if audience == 'approved':
+            members = members.filter(account_status='approved')
+        elif audience == 'pending':
+            members = members.exclude(account_status='approved')
+        notes = [Notification(user=user, title=title, body=body) for user in members]
+        Notification.objects.bulk_create(notes)
+        return Response({'ok': True, 'sent': len(notes)})
+
+
+class AdminUserTaskView(APIView):
+    permission_classes = [IsAuthenticated, StaffOnly]
+
+    def get(self, request):
+        rows = UserTask.objects.select_related('user', 'task').order_by('-id')[:200]
+        return Response([
+            {
+                'id': row.id,
+                'user': row.user_id,
+                'user_name': row.user.full_name,
+                'user_email': row.user.email,
+                'task': row.task_id,
+                'task_title': row.task.title,
+                'completed': row.completed,
+                'completed_at': row.completed_at,
+            }
+            for row in rows
+        ])

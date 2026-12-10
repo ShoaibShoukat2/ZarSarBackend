@@ -1,0 +1,38 @@
+# Python
+.venv/
+venv/
+env/
+wheels/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.Python
+*.so
+
+# Environment — PythonAnywhere secrets stay on the server only
+.env
+.env.local
+
+# Database — live SQLite must never be committed or overwritten by git pull
+*.sqlite3
+*.sqlite3-journal
+db.sqlite3
+data/*.sqlite3
+data/*.sqlite3-journal
+
+# User uploads and collected static
+media/
+staticfiles/
+
+# Local tooling
+.python-version
+*.log
+.mypy_cache/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# OS
+.DS_Store
+Thumbs.db
