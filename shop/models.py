@@ -162,7 +162,6 @@ class CompanySettings(models.Model):
         default=Decimal('20.00'),
     )
     min_withdraw = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('1000.00'))
-    demo_login = models.BooleanField(default=True)
 
     class Meta:
         verbose_name = 'House settings'
@@ -207,7 +206,6 @@ class CompanySettings(models.Model):
             'whatsapp': self.whatsapp,
             'commission_rate': str(self.commission_rate),
             'min_withdraw': str(self.min_withdraw),
-            'demo_login': self.demo_login,
         }
 
 

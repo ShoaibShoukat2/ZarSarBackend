@@ -321,7 +321,7 @@ class AdminCompanySerializer(serializers.ModelSerializer):
             'payment_kicker', 'payment_title', 'payment_text',
             'about_intro', 'about_network', 'step_transfer', 'step_dispatch',
             'bank_name', 'account_number', 'account_holder', 'whatsapp',
-            'commission_rate', 'min_withdraw', 'demo_login',
+            'commission_rate', 'min_withdraw',
         ]
 
 

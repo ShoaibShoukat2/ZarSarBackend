@@ -82,7 +82,6 @@ class Command(BaseCommand):
         company.whatsapp = '923001234567'
         company.commission_rate = Decimal('20.00')
         company.min_withdraw = Decimal('1000.00')
-        company.demo_login = True
         company.save()
 
     def ensure_catalog(self):

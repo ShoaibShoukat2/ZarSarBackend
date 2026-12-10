@@ -119,7 +119,7 @@ class ProductAdmin(admin.ModelAdmin):
 @admin.register(CompanySettings)
 class CompanySettingsAdmin(admin.ModelAdmin):
     fieldsets = (
-        ('House', {'fields': ('house_name', 'tagline', 'demo_login')}),
+        ('House', {'fields': ('house_name', 'tagline')}),
         ('Shop', {'fields': ('shop_kicker', 'shop_title', 'shop_lede', 'shop_aside')}),
         ('Login', {'fields': ('login_kicker', 'login_title', 'login_text', 'signup_kicker', 'signup_title', 'signup_text')}),
         ('Payment', {'fields': ('payment_kicker', 'payment_title', 'payment_text')}),

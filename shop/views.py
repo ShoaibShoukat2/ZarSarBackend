@@ -132,20 +132,6 @@ class LoginView(APIView):
         return Response(token_payload(user))
 
 
-class DemoLoginView(APIView):
-    permission_classes = [AllowAny]
-
-    def post(self, request):
-        if not CompanySettings.load().demo_login:
-            return Response({'detail': 'Preview login is closed.'}, status=400)
-        role = (request.data.get('role') or 'member').strip().lower()
-        email = 'admin@zarsar.com' if role == 'admin' else 'member@zarsar.com'
-        user = User.objects.filter(email=email, is_active=True).first()
-        if user is None:
-            return Response({'detail': 'Demo accounts are not seeded yet.'}, status=400)
-        return Response(token_payload(user))
-
-
 class MeView(APIView):
     permission_classes = [IsAuthenticated]
 
