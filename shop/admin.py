@@ -6,6 +6,7 @@ from .models import (
     CompanySettings,
     Notification,
     Order,
+    ParcelDelivery,
     Payment,
     Product,
     Sale,
@@ -89,12 +90,13 @@ class UserAdmin(admin.ModelAdmin):
     list_display = ('email', 'full_name', 'city', 'status_badge', 'referral_code', 'phone')
     list_filter = ('account_status', 'city')
     search_fields = ('email', 'full_name', 'phone', 'referral_code', 'city')
-    readonly_fields = ('referral_code', 'date_joined', 'last_login')
+    readonly_fields = ('referral_code', 'date_joined', 'last_login', 'approved_at', 'parcel_status', 'parcel_location', 'parcel_checked_at', 'parcel_sync_note', 'parcel_confirmed_at')
     fieldsets = (
         (None, {'fields': ('full_name', 'email', 'phone', 'password')}),
         ('Address', {'fields': ('address', 'city')}),
         ('Network', {'fields': ('referral_code', 'referred_by', 'selected_tier')}),
-        ('Account', {'fields': ('account_status', 'status_note', 'notify_orders', 'notify_wallet', 'is_active', 'is_staff')}),
+        ('Account', {'fields': ('account_status', 'approved_at', 'status_note', 'notify_orders', 'notify_wallet', 'is_active', 'is_staff')}),
+        ('Parcel', {'fields': ('courier', 'parcel_tracking_id', 'parcel_status', 'parcel_location', 'parcel_sync_note', 'parcel_checked_at', 'parcel_confirmed_at')}),
         ('Dates', {'fields': ('date_joined', 'last_login')}),
     )
 
@@ -125,10 +127,18 @@ class CompanySettingsAdmin(admin.ModelAdmin):
         ('Payment', {'fields': ('payment_kicker', 'payment_title', 'payment_text')}),
         ('About', {'fields': ('about_intro', 'about_network', 'step_transfer', 'step_dispatch')}),
         ('Bank', {'fields': ('bank_name', 'account_number', 'account_holder', 'whatsapp', 'commission_rate', 'min_withdraw')}),
+        ('Courier APIs', {'fields': ('postex_token', 'tcs_token', 'leopards_api_key', 'leopards_api_password', 'trax_api_key')}),
     )
 
     def has_add_permission(self, request):
         return not CompanySettings.objects.exists()
+
+
+@admin.register(ParcelDelivery)
+class ParcelDeliveryAdmin(admin.ModelAdmin):
+    list_display = ('tracking_id', 'user', 'courier', 'location', 'confirmed_at')
+    search_fields = ('tracking_id', 'user__email', 'user__full_name', 'location')
+    readonly_fields = ('user', 'tracking_id', 'courier', 'status', 'location', 'history', 'confirmed_at')
 
 
 @admin.register(Order)

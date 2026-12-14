@@ -4,6 +4,7 @@ from decimal import Decimal
 from django.contrib.auth.base_user import BaseUserManager
 from django.contrib.auth.models import AbstractUser
 from django.db import models
+from django.utils import timezone
 
 
 class AccountStatus(models.TextChoices):
@@ -33,6 +34,15 @@ class WithdrawalStatus(models.TextChoices):
     PENDING = 'pending', 'Pending'
     APPROVED = 'approved', 'Approved'
     REJECTED = 'rejected', 'Rejected'
+
+
+class Courier(models.TextChoices):
+    TCS = 'tcs', 'TCS'
+    LEOPARDS = 'leopards', 'Leopards'
+    POSTEX = 'postex', 'PostEx'
+    TRAX = 'trax', 'Trax'
+    MP = 'mp', 'M&P'
+    DAEWOO = 'daewoo', 'Daewoo Fastex'
 
 
 class MemberManager(BaseUserManager):
@@ -105,6 +115,14 @@ class User(AbstractUser):
     )
     notify_orders = models.BooleanField(default=True)
     notify_wallet = models.BooleanField(default=True)
+    approved_at = models.DateTimeField(null=True, blank=True)
+    parcel_tracking_id = models.CharField(max_length=40, blank=True)
+    courier = models.CharField(max_length=20, choices=Courier.choices, blank=True)
+    parcel_status = models.CharField(max_length=40, blank=True)
+    parcel_location = models.CharField(max_length=160, blank=True)
+    parcel_checked_at = models.DateTimeField(null=True, blank=True)
+    parcel_sync_note = models.CharField(max_length=240, blank=True)
+    parcel_confirmed_at = models.DateTimeField(null=True, blank=True)
 
     USERNAME_FIELD = 'email'
     REQUIRED_FIELDS = []
@@ -129,6 +147,17 @@ class User(AbstractUser):
                 if not User.objects.filter(referral_code=code).exists():
                     self.referral_code = code
                     break
+        stamp_approval = False
+        if self.account_status == AccountStatus.APPROVED:
+            previous = None
+            if self.pk:
+                previous = User.objects.filter(pk=self.pk).values_list('account_status', flat=True).first()
+            if previous != AccountStatus.APPROVED:
+                self.approved_at = timezone.now()
+                stamp_approval = True
+        update_fields = kwargs.get('update_fields')
+        if stamp_approval and update_fields is not None and 'approved_at' not in update_fields:
+            kwargs['update_fields'] = [*update_fields, 'approved_at']
         super().save(*args, **kwargs)
 
 
@@ -162,6 +191,11 @@ class CompanySettings(models.Model):
         default=Decimal('20.00'),
     )
     min_withdraw = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('1000.00'))
+    postex_token = models.TextField(blank=True)
+    tcs_token = models.TextField(blank=True)
+    leopards_api_key = models.TextField(blank=True)
+    leopards_api_password = models.TextField(blank=True)
+    trax_api_key = models.TextField(blank=True)
 
     class Meta:
         verbose_name = 'House settings'
@@ -229,6 +263,37 @@ class Order(models.Model):
 
     def __str__(self):
         return f'{self.tracking_code} · {self.product_name}'
+
+
+class ParcelEvent(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='parcel_events')
+    status = models.CharField(max_length=40)
+    detail = models.CharField(max_length=240, blank=True)
+    location = models.CharField(max_length=160, blank=True)
+    happened_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-happened_at', '-id']
+
+    def __str__(self):
+        return f'{self.user} · {self.status}'
+
+
+class ParcelDelivery(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='parcel_deliveries')
+    tracking_id = models.CharField(max_length=40)
+    courier = models.CharField(max_length=20, blank=True)
+    status = models.CharField(max_length=40, default='Delivered')
+    location = models.CharField(max_length=160, blank=True)
+    history = models.JSONField(default=list, blank=True)
+    confirmed_at = models.DateTimeField()
+
+    class Meta:
+        ordering = ['-confirmed_at']
+
+    def __str__(self):
+        return f'{self.tracking_id} · {self.user}'
 
 
 class Payment(models.Model):

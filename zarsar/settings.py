@@ -2,7 +2,11 @@ import os
 from datetime import timedelta
 from pathlib import Path
 
-from dotenv import load_dotenv
+try:
+    from dotenv import load_dotenv
+except ImportError:
+    def load_dotenv(*_args, **_kwargs):
+        return False
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 load_dotenv(BASE_DIR / '.env')
@@ -18,12 +22,15 @@ SECRET_KEY = os.environ.get(
     'dev-only-zarsar-scent-network-change-before-deploy',
 )
 DEBUG = os.environ.get('DJANGO_DEBUG', '1') == '1'
-SERVE_MEDIA = os.environ.get('SERVE_MEDIA', '1' if DEBUG else '0') == '1'
+SERVE_MEDIA = os.environ.get('SERVE_MEDIA', '1') == '1'
 
 if DEBUG:
     ALLOWED_HOSTS = split_env('DJANGO_ALLOWED_HOSTS', '*,localhost,127.0.0.1')
 else:
-    ALLOWED_HOSTS = split_env('DJANGO_ALLOWED_HOSTS', '.pythonanywhere.com')
+    ALLOWED_HOSTS = split_env(
+        'DJANGO_ALLOWED_HOSTS',
+        'zarsar.pythonanywhere.com,.pythonanywhere.com',
+    )
 
 INSTALLED_APPS = [
     'django.contrib.admin',
@@ -41,7 +48,6 @@ INSTALLED_APPS = [
 MIDDLEWARE = [
     'corsheaders.middleware.CorsMiddleware',
     'django.middleware.security.SecurityMiddleware',
-    'whitenoise.middleware.WhiteNoiseMiddleware',
     'django.contrib.sessions.middleware.SessionMiddleware',
     'django.middleware.common.CommonMiddleware',
     'django.middleware.csrf.CsrfViewMiddleware',
@@ -49,6 +55,13 @@ MIDDLEWARE = [
     'django.contrib.messages.middleware.MessageMiddleware',
     'django.middleware.clickjacking.XFrameOptionsMiddleware',
 ]
+
+try:
+    import whitenoise  # noqa: F401
+except ImportError:
+    pass
+else:
+    MIDDLEWARE.insert(2, 'whitenoise.middleware.WhiteNoiseMiddleware')
 
 ROOT_URLCONF = 'zarsar.urls'
 WSGI_APPLICATION = 'zarsar.wsgi.application'
@@ -70,7 +83,10 @@ TEMPLATES = [
 ]
 
 DB_PATH = os.environ.get('DJANGO_DB_PATH', str(BASE_DIR / 'db.sqlite3'))
-Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+try:
+    Path(DB_PATH).parent.mkdir(parents=True, exist_ok=True)
+except OSError:
+    pass
 
 DATABASES = {
     'default': {
@@ -81,12 +97,7 @@ DATABASES = {
 
 AUTH_USER_MODEL = 'shop.User'
 
-AUTH_PASSWORD_VALIDATORS = [
-    {'NAME': 'django.contrib.auth.password_validation.UserAttributeSimilarityValidator'},
-    {'NAME': 'django.contrib.auth.password_validation.MinimumLengthValidator', 'OPTIONS': {'min_length': 8}},
-    {'NAME': 'django.contrib.auth.password_validation.CommonPasswordValidator'},
-    {'NAME': 'django.contrib.auth.password_validation.NumericPasswordValidator'},
-]
+AUTH_PASSWORD_VALIDATORS = []
 
 LANGUAGE_CODE = 'en-us'
 TIME_ZONE = 'Asia/Karachi'
@@ -97,17 +108,25 @@ STATIC_URL = 'static/'
 STATIC_ROOT = BASE_DIR / 'staticfiles'
 MEDIA_URL = '/media/'
 MEDIA_ROOT = Path(os.environ.get('DJANGO_MEDIA_ROOT', str(BASE_DIR / 'media')))
-MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
+try:
+    MEDIA_ROOT.mkdir(parents=True, exist_ok=True)
+except OSError:
+    pass
 
 if not DEBUG:
-    STORAGES = {
-        'default': {
-            'BACKEND': 'django.core.files.storage.FileSystemStorage',
-        },
-        'staticfiles': {
-            'BACKEND': 'whitenoise.storage.CompressedStaticFilesStorage',
-        },
-    }
+    try:
+        import whitenoise.storage  # noqa: F401
+    except ImportError:
+        pass
+    else:
+        STORAGES = {
+            'default': {
+                'BACKEND': 'django.core.files.storage.FileSystemStorage',
+            },
+            'staticfiles': {
+                'BACKEND': 'whitenoise.storage.CompressedStaticFilesStorage',
+            },
+        }
 
 DEFAULT_AUTO_FIELD = 'django.db.models.BigAutoField'
 
@@ -137,10 +156,14 @@ CORS_ALLOWED_ORIGINS = split_env(
 )
 CORS_ALLOWED_ORIGIN_REGEXES = [
     r'^https://.*\.vercel\.app$',
+    r'^http://(localhost|127\.0\.0\.1)(:\d+)?$',
 ]
 CSRF_TRUSTED_ORIGINS = split_env(
     'CSRF_TRUSTED_ORIGINS',
-    ','.join(CORS_ALLOWED_ORIGINS),
+    ','.join([
+        *CORS_ALLOWED_ORIGINS,
+        'https://zarsar.pythonanywhere.com',
+    ]),
 )
 
 if not DEBUG:

@@ -1,7 +1,5 @@
 import re
 
-from django.contrib.auth.password_validation import validate_password
-from django.core.exceptions import ValidationError as DjangoValidationError
 from rest_framework import serializers
 
 from .models import (
@@ -158,10 +156,6 @@ class RegisterSerializer(serializers.Serializer):
     def validate(self, attrs):
         if attrs['password'] != attrs['confirm_password']:
             raise serializers.ValidationError({'confirm_password': 'Passwords do not match.'})
-        try:
-            validate_password(attrs['password'])
-        except DjangoValidationError as exc:
-            raise serializers.ValidationError({'password': list(exc.messages)}) from exc
         if not Product.objects.filter(slug=attrs['tier_slug'], is_active=True).exists():
             raise serializers.ValidationError({'tier_slug': 'Please select a perfume tier.'})
         return attrs

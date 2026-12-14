@@ -157,12 +157,8 @@ class PasswordView(APIView):
             return Response({'old_password': ['Current password is incorrect.']}, status=400)
         if new != confirm:
             return Response({'confirm_password': ['Passwords do not match.']}, status=400)
-        from django.contrib.auth.password_validation import validate_password
-        from django.core.exceptions import ValidationError as DjangoValidationError
-        try:
-            validate_password(new, user)
-        except DjangoValidationError as exc:
-            return Response({'new_password': list(exc.messages)}, status=400)
+        if not new:
+            return Response({'new_password': ['Enter a password.']}, status=400)
         user.set_password(new)
         user.save(update_fields=['password'])
         return Response({'detail': 'Password updated.'})
@@ -254,6 +250,27 @@ class OrderListView(APIView):
     def get(self, request):
         orders = Order.objects.filter(user=request.user)
         return Response(OrderSerializer(orders, many=True).data)
+
+
+class ParcelView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request):
+        from .tracking import parcel_payload, sync_parcel
+        user = request.user
+        if user.parcel_tracking_id and not user.parcel_confirmed_at:
+            sync_parcel(user, force=request.query_params.get('refresh') == '1')
+            user.refresh_from_db()
+        return Response(parcel_payload(user))
+
+    def post(self, request):
+        from .tracking import TrackError, confirm_receipt, parcel_payload
+        try:
+            confirm_receipt(request.user)
+        except TrackError as exc:
+            return Response({'detail': str(exc)}, status=400)
+        request.user.refresh_from_db()
+        return Response(parcel_payload(request.user))
 
 
 class WalletView(APIView):

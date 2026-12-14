@@ -2,6 +2,8 @@ from django.urls import path
 
 from .admin_api import (
     AdminBroadcastView,
+    AdminDispatchDetailView,
+    AdminDispatchView,
     AdminCertificateView,
     AdminCompanyView,
     AdminLookupsView,
@@ -30,6 +32,7 @@ from .views import (
     NotificationListView,
     NotificationReadView,
     OrderListView,
+    ParcelView,
     PasswordView,
     PaymentCreateView,
     ProductListView,
@@ -52,6 +55,7 @@ urlpatterns = [
     path('auth/password/', PasswordView.as_view()),
     path('payments/', PaymentCreateView.as_view()),
     path('orders/', OrderListView.as_view()),
+    path('parcel/', ParcelView.as_view()),
     path('wallet/', WalletView.as_view()),
     path('wallet/withdraw/', WithdrawView.as_view()),
     path('wallet/reward-transfer/', RewardTransferView.as_view()),
@@ -68,6 +72,8 @@ urlpatterns = [
     path('admin/members/<int:pk>/', AdminMemberView.as_view()),
     path('admin/products/', AdminProductView.as_view()),
     path('admin/products/<int:pk>/', AdminProductView.as_view()),
+    path('admin/dispatch/', AdminDispatchView.as_view()),
+    path('admin/dispatch/<int:pk>/', AdminDispatchDetailView.as_view()),
     path('admin/orders/', AdminOrderView.as_view()),
     path('admin/orders/<int:pk>/', AdminOrderView.as_view()),
     path('admin/payments/', AdminPaymentView.as_view()),

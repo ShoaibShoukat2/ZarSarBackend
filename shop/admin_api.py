@@ -2,6 +2,7 @@ from decimal import Decimal, InvalidOperation
 
 from django.db.models import Count, Q, Sum
 from django.shortcuts import get_object_or_404
+from django.utils import timezone
 from django.utils.text import slugify
 from rest_framework.permissions import BasePermission, IsAuthenticated
 from rest_framework.response import Response
@@ -34,6 +35,7 @@ from .services import (
     reject_withdrawal,
     set_order_status,
 )
+from .tracking import courier_choices, dispatch_row, recent_deliveries, sync_parcel
 
 
 class StaffOnly(BasePermission):
@@ -322,6 +324,7 @@ class AdminCompanySerializer(serializers.ModelSerializer):
             'about_intro', 'about_network', 'step_transfer', 'step_dispatch',
             'bank_name', 'account_number', 'account_holder', 'whatsapp',
             'commission_rate', 'min_withdraw',
+            'postex_token', 'tcs_token', 'leopards_api_key', 'leopards_api_password', 'trax_api_key',
         ]
 
 
@@ -336,6 +339,12 @@ class AdminOverviewView(APIView):
         wallets = Wallet.objects.all()
         sales = Sale.objects.all()
         ctx = {'request': request}
+        today = timezone.localdate()
+        approved_today = (
+            members.filter(account_status='approved', approved_at__date=today)
+            .select_related('selected_tier')
+            .order_by('-approved_at')
+        )
         return Response({
             'stats': {
                 'members': members.count(),
@@ -351,7 +360,9 @@ class AdminOverviewView(APIView):
                 'wallet_float': money(wallets.aggregate(total=Sum('balance'))['total']),
                 'products': Product.objects.count(),
                 'tasks': Task.objects.filter(is_active=True).count(),
+                'approved_today': approved_today.count(),
             },
+            'today_approved': [dispatch_row(user) for user in approved_today],
             'pending_payments': AdminPaymentSerializer(payments.filter(status='submitted')[:12], many=True, context=ctx).data,
             'pending_withdrawals': AdminWithdrawalSerializer(withdrawals.filter(status='pending')[:12], many=True).data,
             'recent_orders': AdminOrderSerializer(orders.select_related('user', 'product')[:8], many=True, context=ctx).data,
@@ -656,6 +667,90 @@ class AdminBroadcastView(APIView):
         notes = [Notification(user=user, title=title, body=body) for user in members]
         Notification.objects.bulk_create(notes)
         return Response({'ok': True, 'sent': len(notes)})
+
+
+class AdminDispatchView(APIView):
+    permission_classes = [IsAuthenticated, StaffOnly]
+
+    def get(self, request):
+        today = timezone.localdate()
+        users = (
+            User.objects.filter(account_status='approved', approved_at__date=today)
+            .select_related('selected_tier')
+            .order_by('-approved_at')
+        )
+        return Response({
+            'date': today.isoformat(),
+            'couriers': courier_choices(),
+            'users': [dispatch_row(user) for user in users],
+            'deliveries': recent_deliveries(),
+        })
+
+    def post(self, request):
+        today = timezone.localdate()
+        users = User.objects.filter(
+            account_status='approved',
+            approved_at__date=today,
+        ).exclude(parcel_tracking_id='')
+        for user in users:
+            sync_parcel(user, force=True)
+        users = (
+            User.objects.filter(account_status='approved', approved_at__date=today)
+            .select_related('selected_tier')
+            .order_by('-approved_at')
+        )
+        return Response({
+            'date': today.isoformat(),
+            'couriers': courier_choices(),
+            'users': [dispatch_row(user) for user in users],
+            'deliveries': recent_deliveries(),
+        })
+
+
+class AdminDispatchDetailView(APIView):
+    permission_classes = [IsAuthenticated, StaffOnly]
+
+    def patch(self, request, pk):
+        user = get_object_or_404(User.objects.select_related('selected_tier'), pk=pk)
+        if user.account_status != 'approved':
+            return Response({'detail': 'Approve the account before adding a tracking ID.'}, status=400)
+        tracking = (request.data.get('parcel_tracking_id') or '').strip()
+        courier = (request.data.get('courier') or '').strip().lower()
+        allowed = {item['value'] for item in courier_choices()}
+        if tracking and (len(tracking) < 4 or len(tracking) > 40):
+            return Response({'detail': 'Enter the courier tracking ID.'}, status=400)
+        if tracking and courier not in allowed:
+            return Response({'detail': 'Choose the courier company.'}, status=400)
+        previous_id = user.parcel_tracking_id
+        user.parcel_tracking_id = tracking
+        user.courier = courier if tracking else ''
+        if not tracking:
+            user.parcel_status = ''
+            user.parcel_location = ''
+            user.parcel_sync_note = ''
+            user.parcel_checked_at = None
+            user.save(update_fields=[
+                'parcel_tracking_id', 'courier', 'parcel_status', 'parcel_location',
+                'parcel_sync_note', 'parcel_checked_at',
+            ])
+            user.parcel_events.all().delete()
+        else:
+            if tracking != previous_id:
+                user.parcel_status = ''
+                user.parcel_location = ''
+                user.parcel_sync_note = ''
+                user.parcel_checked_at = None
+                user.parcel_confirmed_at = None
+            user.save(update_fields=[
+                'parcel_tracking_id', 'courier', 'parcel_status', 'parcel_location',
+                'parcel_sync_note', 'parcel_checked_at', 'parcel_confirmed_at',
+            ])
+            if tracking != previous_id:
+                user.parcel_events.all().delete()
+                notify(user, 'Parcel booked', f'Your parcel tracking ID is {tracking}.')
+            sync_parcel(user, force=True)
+        user.refresh_from_db()
+        return Response(dispatch_row(user))
 
 
 class AdminUserTaskView(APIView):
