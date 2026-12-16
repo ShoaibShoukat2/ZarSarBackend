@@ -1,6 +1,6 @@
 from decimal import Decimal, InvalidOperation
 
-from django.db.models import Count, Q, Sum
+from django.db.models import Count, F, Q, Sum
 from django.shortcuts import get_object_or_404
 from django.utils import timezone
 from django.utils.text import slugify
@@ -8,6 +8,7 @@ from rest_framework.permissions import BasePermission, IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from rest_framework import serializers
+from rest_framework_simplejwt.tokens import RefreshToken
 
 from .models import (
     Certificate,
@@ -16,6 +17,7 @@ from .models import (
     Order,
     Payment,
     Product,
+    Review,
     Sale,
     Task,
     User,
@@ -23,7 +25,7 @@ from .models import (
     Wallet,
     Withdrawal,
 )
-from .serializers import ProductSerializer
+from .serializers import ProductSerializer, UserSerializer
 from .services import (
     approve_payment,
     approve_withdrawal,
@@ -34,6 +36,7 @@ from .services import (
     reject_payment,
     reject_withdrawal,
     set_order_status,
+    sync_order_stock,
 )
 from .tracking import courier_choices, dispatch_row, recent_deliveries, sync_parcel
 
@@ -153,7 +156,7 @@ class AdminProductSerializer(serializers.ModelSerializer):
         model = Product
         fields = [
             'id', 'name', 'slug', 'price', 'volume_ml', 'notes',
-            'description', 'sort_order', 'is_active',
+            'description', 'sort_order', 'is_active', 'stock_qty', 'low_stock',
         ]
         extra_kwargs = {'slug': {'required': False, 'allow_blank': True}}
 
@@ -207,7 +210,9 @@ class AdminOrderSerializer(serializers.ModelSerializer):
         validated.setdefault('shipping_phone', user.phone)
         validated.setdefault('shipping_address', user.address)
         validated.setdefault('shipping_city', user.city)
-        return super().create(validated)
+        order = super().create(validated)
+        sync_order_stock(order)
+        return order
 
 
 class AdminPaymentSerializer(serializers.ModelSerializer):
@@ -215,6 +220,11 @@ class AdminPaymentSerializer(serializers.ModelSerializer):
     order_code = serializers.CharField(source='order.tracking_code', read_only=True)
     member_name = serializers.CharField(source='order.user.full_name', read_only=True)
     member_email = serializers.EmailField(source='order.user.email', read_only=True)
+    member_phone = serializers.CharField(source='order.user.phone', read_only=True)
+    member_username = serializers.CharField(source='order.user.username', read_only=True)
+    upliner_name = serializers.SerializerMethodField()
+    upliner_email = serializers.SerializerMethodField()
+    upliner_team = serializers.SerializerMethodField()
     amount = serializers.DecimalField(source='order.amount', max_digits=10, decimal_places=2, read_only=True)
     product_name = serializers.CharField(source='order.product_name', read_only=True)
 
@@ -222,6 +232,8 @@ class AdminPaymentSerializer(serializers.ModelSerializer):
         model = Payment
         fields = [
             'id', 'order', 'order_code', 'member_name', 'member_email',
+            'member_phone', 'member_username',
+            'upliner_name', 'upliner_email', 'upliner_team',
             'transaction_id', 'sender_number', 'sender_name', 'screenshot',
             'screenshot_url', 'status', 'commission_paid', 'created_at',
             'amount', 'product_name',
@@ -234,6 +246,27 @@ class AdminPaymentSerializer(serializers.ModelSerializer):
         request = self.context.get('request')
         url = obj.screenshot.url
         return request.build_absolute_uri(url) if request else url
+
+    def _upliner(self, obj):
+        user = getattr(getattr(obj, 'order', None), 'user', None)
+        return getattr(user, 'referred_by', None) if user else None
+
+    def get_upliner_name(self, obj):
+        upliner = self._upliner(obj)
+        return (upliner.full_name or upliner.email) if upliner else ''
+
+    def get_upliner_email(self, obj):
+        upliner = self._upliner(obj)
+        return upliner.email if upliner else ''
+
+    def get_upliner_team(self, obj):
+        upliner = self._upliner(obj)
+        if upliner is None:
+            return []
+        return [
+            {'name': member.full_name or member.email, 'email': member.email}
+            for member in upliner.referrals.all().order_by('full_name', 'id')
+        ]
 
 
 class AdminWithdrawalSerializer(serializers.ModelSerializer):
@@ -361,6 +394,8 @@ class AdminOverviewView(APIView):
                 'products': Product.objects.count(),
                 'tasks': Task.objects.filter(is_active=True).count(),
                 'approved_today': approved_today.count(),
+                'pending_reviews': Review.objects.filter(status='pending').count(),
+                'low_stock': Product.objects.filter(is_active=True, stock_qty__lte=F('low_stock')).count(),
             },
             'today_approved': [dispatch_row(user) for user in approved_today],
             'pending_payments': AdminPaymentSerializer(payments.filter(status='submitted')[:12], many=True, context=ctx).data,
@@ -391,6 +426,7 @@ class AdminLookupsView(APIView):
             'order_statuses': [{'value': k, 'label': v} for k, v in Order._meta.get_field('status').choices],
             'payment_statuses': [{'value': k, 'label': v} for k, v in Payment._meta.get_field('status').choices],
             'withdrawal_statuses': [{'value': k, 'label': v} for k, v in Withdrawal._meta.get_field('status').choices],
+            'review_statuses': [{'value': k, 'label': v} for k, v in Review._meta.get_field('status').choices],
         })
 
 
@@ -506,7 +542,8 @@ class AdminPaymentView(CrudView):
     model = Payment
     serializer_class = AdminPaymentSerializer
     search_fields = ['transaction_id', 'sender_name', 'sender_number', 'order__tracking_code', 'order__user__email']
-    select_related = ('order__user',)
+    select_related = ('order__user__referred_by',)
+    prefetch_related = ('order__user__referred_by__referrals',)
 
 
 class AdminPaymentApproveView(APIView):
@@ -641,6 +678,137 @@ class AdminCertificateView(CrudView):
     serializer_class = AdminCertificateSerializer
     search_fields = ['serial', 'holder_name', 'title', 'user__email']
     select_related = ('user',)
+
+
+class AdminReviewSerializer(serializers.ModelSerializer):
+    user_email = serializers.EmailField(source='user.email', read_only=True)
+    user_name = serializers.CharField(source='user.full_name', read_only=True)
+
+    class Meta:
+        model = Review
+        fields = [
+            'id', 'user', 'user_email', 'user_name', 'rating', 'body',
+            'status', 'status_note', 'created_at', 'updated_at',
+        ]
+        read_only_fields = ['created_at', 'updated_at']
+
+
+class AdminReviewView(CrudView):
+    model = Review
+    serializer_class = AdminReviewSerializer
+    search_fields = ['body', 'user__email', 'user__full_name']
+    select_related = ('user',)
+
+
+class AdminReviewApproveView(APIView):
+    permission_classes = [IsAuthenticated, StaffOnly]
+
+    def post(self, request, pk):
+        review = get_object_or_404(Review.objects.select_related('user'), pk=pk)
+        review.status = 'approved'
+        review.status_note = ''
+        review.save(update_fields=['status', 'status_note', 'updated_at'])
+        notify(review.user, 'Review published', 'Your house review is now visible to other members.')
+        return Response(AdminReviewSerializer(review).data)
+
+
+class AdminReviewRejectView(APIView):
+    permission_classes = [IsAuthenticated, StaffOnly]
+
+    def post(self, request, pk):
+        review = get_object_or_404(Review.objects.select_related('user'), pk=pk)
+        note = (request.data.get('note') or '').strip()
+        review.status = 'rejected'
+        review.status_note = note or 'Please write a clearer review and submit again.'
+        review.save(update_fields=['status', 'status_note', 'updated_at'])
+        notify(review.user, 'Review needs a rewrite', review.status_note)
+        return Response(AdminReviewSerializer(review).data)
+
+
+class AdminInventoryView(APIView):
+    permission_classes = [IsAuthenticated, StaffOnly]
+
+    def queryset(self):
+        sold = Count('orders', filter=Q(orders__stock_taken=True), distinct=True)
+        return Product.objects.annotate(sold_count=sold).order_by('sort_order', 'name')
+
+    def row(self, product):
+        remaining = product.stock_qty
+        if remaining <= 0:
+            band = 'out'
+        elif remaining <= product.low_stock:
+            band = 'low'
+        else:
+            band = 'ok'
+        return {
+            'id': product.id,
+            'name': product.name,
+            'slug': product.slug,
+            'volume_ml': product.volume_ml,
+            'price': str(product.price),
+            'is_active': product.is_active,
+            'stock_qty': product.stock_qty,
+            'low_stock': product.low_stock,
+            'sold_count': getattr(product, 'sold_count', 0),
+            'band': band,
+        }
+
+    def get(self, request):
+        qs = self.queryset()
+        q = (request.query_params.get('q') or '').strip()
+        if q:
+            qs = qs.filter(Q(name__icontains=q) | Q(slug__icontains=q) | Q(notes__icontains=q))
+        return Response([self.row(product) for product in qs])
+
+    def patch(self, request, pk=None):
+        if pk is None:
+            return Response({'detail': 'Choose a bottle.'}, status=400)
+        product = get_object_or_404(Product, pk=pk)
+        payload = {}
+        if 'stock_qty' in request.data:
+            try:
+                qty = int(request.data.get('stock_qty'))
+            except (TypeError, ValueError):
+                return Response({'detail': 'Enter a valid remaining quantity.'}, status=400)
+            if qty < 0:
+                return Response({'detail': 'Stock cannot be negative.'}, status=400)
+            payload['stock_qty'] = qty
+        if 'add_stock' in request.data and request.data.get('add_stock') not in (None, ''):
+            try:
+                delta = int(request.data.get('add_stock'))
+            except (TypeError, ValueError):
+                return Response({'detail': 'Enter how many bottles to add.'}, status=400)
+            payload['stock_qty'] = max(0, product.stock_qty + delta)
+        if 'low_stock' in request.data:
+            try:
+                payload['low_stock'] = max(0, int(request.data.get('low_stock')))
+            except (TypeError, ValueError):
+                return Response({'detail': 'Enter a valid low-stock alert.'}, status=400)
+        for key, value in payload.items():
+            setattr(product, key, value)
+        if payload:
+            product.save(update_fields=list(payload.keys()))
+        product = self.queryset().get(pk=product.pk)
+        return Response(self.row(product))
+
+
+class AdminMemberLoginView(APIView):
+    permission_classes = [IsAuthenticated, StaffOnly]
+
+    def post(self, request, pk):
+        member = get_object_or_404(User, pk=pk)
+        if member.pk == request.user.pk:
+            return Response({'detail': 'You are already on this desk.'}, status=400)
+        if member.account_status != 'approved':
+            return Response({'detail': 'Only approved member accounts can be opened.'}, status=400)
+        if not member.is_active:
+            return Response({'detail': 'This account is inactive.'}, status=400)
+        refresh = RefreshToken.for_user(member)
+        return Response({
+            'access': str(refresh.access_token),
+            'refresh': str(refresh),
+            'user': UserSerializer(member).data,
+        })
 
 
 class AdminNotificationView(CrudView):

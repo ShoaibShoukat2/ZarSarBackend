@@ -77,6 +77,8 @@ class Product(models.Model):
     description = models.TextField()
     sort_order = models.PositiveIntegerField(default=0)
     is_active = models.BooleanField(default=True)
+    stock_qty = models.PositiveIntegerField(default=0)
+    low_stock = models.PositiveIntegerField(default=5)
 
     class Meta:
         ordering = ['sort_order', 'price']
@@ -116,6 +118,7 @@ class User(AbstractUser):
     notify_orders = models.BooleanField(default=True)
     notify_wallet = models.BooleanField(default=True)
     approved_at = models.DateTimeField(null=True, blank=True)
+    seller_rank = models.CharField(max_length=20, default='bronze')
     parcel_tracking_id = models.CharField(max_length=40, blank=True)
     courier = models.CharField(max_length=20, choices=Courier.choices, blank=True)
     parcel_status = models.CharField(max_length=40, blank=True)
@@ -255,6 +258,7 @@ class Order(models.Model):
     shipping_phone = models.CharField(max_length=30, blank=True)
     shipping_address = models.TextField(blank=True)
     shipping_city = models.CharField(max_length=100, blank=True)
+    stock_taken = models.BooleanField(default=False)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -371,6 +375,55 @@ class Task(models.Model):
         return self.title
 
 
+class RankReward(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='rank_rewards')
+    rank_code = models.CharField(max_length=20)
+    rank_label = models.CharField(max_length=40)
+    previous_label = models.CharField(max_length=40)
+    bonus = models.DecimalField(max_digits=12, decimal_places=2, default=Decimal('0.00'))
+    claimed_at = models.DateTimeField(null=True, blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        unique_together = ('user', 'rank_code')
+        ordering = ['id']
+
+    def __str__(self):
+        return f'{self.user} · {self.rank_label}'
+
+
+class WalletEntry(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='wallet_entries')
+    kind = models.CharField(max_length=20)
+    amount = models.DecimalField(max_digits=12, decimal_places=2)
+    note = models.CharField(max_length=180)
+    created_at = models.DateTimeField(auto_now_add=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.user} · {self.kind} · {self.amount}'
+
+
+class TaskCheck(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='task_checks')
+    task = models.ForeignKey('Task', on_delete=models.CASCADE, related_name='checks')
+    day = models.DateField()
+
+    class Meta:
+        unique_together = ('user', 'task', 'day')
+
+
+class DailyPayout(models.Model):
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='daily_payouts')
+    day = models.DateField()
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+
+    class Meta:
+        unique_together = ('user', 'day')
+
+
 class UserTask(models.Model):
     user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='task_progress')
     task = models.ForeignKey(Task, on_delete=models.CASCADE, related_name='progress')
@@ -382,6 +435,28 @@ class UserTask(models.Model):
 
     def __str__(self):
         return f'{self.user} · {self.task}'
+
+
+class ReviewStatus(models.TextChoices):
+    PENDING = 'pending', 'Pending'
+    APPROVED = 'approved', 'Approved'
+    REJECTED = 'rejected', 'Rejected'
+
+
+class Review(models.Model):
+    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='review')
+    rating = models.PositiveSmallIntegerField()
+    body = models.TextField()
+    status = models.CharField(max_length=20, choices=ReviewStatus.choices, default=ReviewStatus.PENDING)
+    status_note = models.TextField(blank=True)
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        ordering = ['-created_at']
+
+    def __str__(self):
+        return f'{self.user} · {self.rating}★'
 
 
 class Certificate(models.Model):

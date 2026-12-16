@@ -6,12 +6,12 @@ from django.core.management.base import BaseCommand
 from django.utils import timezone
 
 from shop.models import (
-    Certificate,
     CompanySettings,
     Notification,
     Order,
     Payment,
     Product,
+    Review,
     Sale,
     Task,
     User,
@@ -61,7 +61,7 @@ class Command(BaseCommand):
         company.signup_kicker = 'Membership'
         company.signup_title = 'Open your account.'
         company.signup_text = (
-            'Your details stay with the house. After the transfer is verified, your shopping link, pocket, and certificates unlock.'
+            'Your details stay with the house. After the transfer is verified, your shopping link, pocket, and reviews unlock.'
         )
         company.payment_kicker = 'Verification'
         company.payment_title = 'Pay the house directly.'
@@ -69,10 +69,12 @@ class Command(BaseCommand):
             'Transfer the exact bottle amount, then send the receipt. We match the transaction before anything is dispatched.'
         )
         company.about_intro = (
-            'ZarSar is a perfume house with two bottles. Prime is blended for the day. Royal is blended for the evening.'
+            'At ZarSar, we believe the right fragrance speaks before you do. '
+            'Our unique fragrances are designed to add confidence, elegance, and a lasting impression to your personality.'
         )
         company.about_network = (
-            'Members may share a personal shopping link. When someone they invite completes a verified order, a commission is added to their pocket.'
+            'ZarSar is more than a fragrance brand. We are building a community of 100,000+ trusted customers, '
+            'while creating earning opportunities through our product-selling network.'
         )
         company.step_transfer = 'Pay the house account and attach the receipt.'
         company.step_dispatch = 'After verification, the bottle leaves the atelier.'
@@ -85,73 +87,69 @@ class Command(BaseCommand):
         company.save()
 
     def ensure_catalog(self):
-        Product.objects.get_or_create(
+        prime, _ = Product.objects.get_or_create(
             slug='prime',
             defaults={
                 'name': 'PRIME',
-                'price': Decimal('2500.00'),
+                'price': Decimal('3000.00'),
                 'volume_ml': 30,
                 'notes': 'Bergamot, jasmine, and a soft musk',
                 'description': 'A bright everyday signature. Citrus opens, white florals stay close, and musk leaves a clean trail.',
                 'sort_order': 1,
                 'is_active': True,
+                'stock_qty': 80,
+                'low_stock': 10,
             },
         )
-        Product.objects.get_or_create(
+        if prime.price != Decimal('3000.00'):
+            prime.price = Decimal('3000.00')
+            prime.save(update_fields=['price'])
+        if prime.stock_qty == 0:
+            prime.stock_qty = 80
+            prime.low_stock = 10
+            prime.save(update_fields=['stock_qty', 'low_stock'])
+        royal, _ = Product.objects.get_or_create(
             slug='royal',
             defaults={
                 'name': 'ROYAL',
-                'price': Decimal('6000.00'),
+                'price': Decimal('7000.00'),
                 'volume_ml': 50,
                 'notes': 'Saffron, oud, and amber resin',
                 'description': 'The house signature. Saffron and oud over a warm amber base, blended for evenings.',
                 'sort_order': 2,
                 'is_active': True,
+                'stock_qty': 40,
+                'low_stock': 8,
             },
         )
+        if royal.price != Decimal('7000.00'):
+            royal.price = Decimal('7000.00')
+            royal.save(update_fields=['price'])
+        if royal.stock_qty == 0:
+            royal.stock_qty = 40
+            royal.low_stock = 8
+            royal.save(update_fields=['stock_qty', 'low_stock'])
         company = CompanySettings.load()
         if not company.about_intro:
             self.apply_house_copy(company)
-        Task.objects.get_or_create(
-            code='share',
-            defaults={
-                'title': 'Share your shopping link',
-                'detail': 'Send your personal link to someone who would wear the house.',
-                'reward': Decimal('500.00'),
-                'sort_order': 1,
-                'is_active': True,
-            },
-        )
-        Task.objects.get_or_create(
-            code='story',
-            defaults={
-                'title': "Post today's scent note",
-                'detail': 'Share Prime or Royal on your WhatsApp status.',
-                'reward': Decimal('300.00'),
-                'sort_order': 2,
-                'is_active': True,
-            },
-        )
-        Task.objects.get_or_create(
-            code='profile',
-            defaults={
-                'title': 'Complete your profile',
-                'detail': 'Confirm your city, address, and WhatsApp number.',
-                'reward': Decimal('200.00'),
-                'sort_order': 3,
-                'is_active': True,
-            },
-        )
-        Task.objects.get_or_create(
-            code='introduce',
-            defaults={
-                'title': 'Introduce Royal',
-                'detail': 'Tell one Prime wearer about the 50ml Royal bottle.',
-                'reward': Decimal('500.00'),
-                'sort_order': 4,
-                'is_active': True,
-            },
-        )
+        Task.objects.exclude(code__in=['youtube', 'facebook', 'snapchat', 'tiktok']).update(is_active=False)
+        room = [
+            ('youtube', 'Like on YouTube', 'Like today’s ZarSar video.', 1),
+            ('facebook', 'Like on Facebook', 'Like today’s ZarSar post.', 2),
+            ('snapchat', 'Like on Snapchat', 'Like today’s ZarSar story.', 3),
+            ('tiktok', 'Like on TikTok', 'Like today’s ZarSar clip.', 4),
+        ]
+        for code, title, detail, order in room:
+            Task.objects.update_or_create(
+                code=code,
+                defaults={
+                    'title': title,
+                    'detail': detail,
+                    'reward': Decimal('0.00'),
+                    'sort_order': order,
+                    'is_active': True,
+                },
+            )
 
     def ensure_house_admin(self):
         if User.objects.filter(is_superuser=True).exists():
@@ -241,7 +239,7 @@ class Command(BaseCommand):
         Order.objects.filter(user=member).delete()
         Sale.objects.filter(seller=member).delete()
         Withdrawal.objects.filter(user=member).delete()
-        Certificate.objects.filter(user=member).delete()
+        Review.objects.filter(user=member).delete()
         UserTask.objects.filter(user=member).delete()
         Notification.objects.filter(user=member).delete()
 
@@ -335,29 +333,11 @@ class Command(BaseCommand):
         UserTask.objects.create(user=member, task=tasks['share'], completed=True, completed_at=at(2026, 11, 2))
         UserTask.objects.create(user=member, task=tasks['profile'], completed=True, completed_at=at(2026, 10, 12))
 
-        Certificate.objects.create(
+        Review.objects.create(
             user=member,
-            holder_name=member.full_name,
-            title='House Member',
-            citation='Admitted to ZarSar Scent & Network and trusted with a personal shopping link.',
-            issued_on=datetime(2026, 6, 1).date(),
-            serial='ZS-CERT-1008',
-        )
-        Certificate.objects.create(
-            user=member,
-            holder_name=member.full_name,
-            title='Prime Bearer',
-            citation='Completed a verified Prime order and introduced the 30ml bottle with care.',
-            issued_on=datetime(2026, 8, 18).date(),
-            serial='ZS-CERT-1044',
-        )
-        Certificate.objects.create(
-            user=member,
-            holder_name=member.full_name,
-            title='Royal Atelier',
-            citation='Carried the 50ml Royal signature and recorded verified referral sales for the house.',
-            issued_on=datetime(2026, 11, 12).date(),
-            serial='ZS-CERT-1180',
+            rating=5,
+            body='Royal lasts through the evening and the house desk made the order simple to follow.',
+            status='approved',
         )
 
         Notification.objects.create(

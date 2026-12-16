@@ -10,11 +10,14 @@ from .models import (
     Notification,
     Order,
     Payment,
+    Product,
     Sale,
     User,
     Wallet,
     Withdrawal,
 )
+
+SOLD_STATUSES = {'approved', 'packed', 'dispatched', 'delivered'}
 
 
 def new_tracking():
@@ -64,6 +67,8 @@ def credit_referrer(order, user, payment):
             f'PKR {commission} was added to your pocket.'
         ),
     )
+    from .ranks import sync_seller_rank
+    sync_seller_rank(User.objects.get(pk=referrer_id))
     return commission
 
 
@@ -87,8 +92,11 @@ def approve_payment(payment_id):
         user.status_note = ''
         user.save()
     notify(user, 'Account approved', 'Your payment is verified. Your order will move into packing shortly.')
+    from .ranks import credit_joining_bonus, sync_seller_rank
+    credit_joining_bonus(user, order)
     credit_referrer(order, user, payment)
     payment.save()
+    sync_order_stock(order)
     return payment
 
 
@@ -101,6 +109,7 @@ def reject_payment(payment_id, note=''):
     order = payment.order
     order.status = 'rejected'
     order.save()
+    sync_order_stock(order)
     user = order.user
     if user.account_status != 'approved':
         user.account_status = 'rejected'
@@ -117,6 +126,7 @@ def set_order_status(order_id, status):
         return order
     order.status = status
     order.save()
+    sync_order_stock(order)
     notify(
         order.user,
         'Order update',
@@ -169,6 +179,25 @@ def credit_sale_wallet(sale, previous=None):
     if wallet.total_earned < 0:
         wallet.total_earned = Decimal('0.00')
     wallet.save(update_fields=['balance', 'total_earned'])
+
+
+def sync_order_stock(order):
+    product = Product.objects.select_for_update().filter(pk=order.product_id).first()
+    if product is None:
+        return order
+    sold = order.status in SOLD_STATUSES
+    if sold and not order.stock_taken:
+        if product.stock_qty > 0:
+            product.stock_qty -= 1
+            product.save(update_fields=['stock_qty'])
+        order.stock_taken = True
+        order.save(update_fields=['stock_taken'])
+    elif not sold and order.stock_taken:
+        product.stock_qty += 1
+        product.save(update_fields=['stock_qty'])
+        order.stock_taken = False
+        order.save(update_fields=['stock_taken'])
+    return order
 
 
 def next_certificate_serial():

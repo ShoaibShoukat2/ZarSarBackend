@@ -16,8 +16,10 @@ from .models import (
     Order,
     Payment,
     Product,
+    Review,
     Sale,
     Task,
+    TaskCheck,
     User,
     UserTask,
     Wallet,
@@ -25,15 +27,26 @@ from .models import (
 )
 from .serializers import (
     CertificateSerializer,
+    MemberReviewSerializer,
     NotificationSerializer,
     OrderSerializer,
     PaymentInputSerializer,
     ProductSerializer,
+    PublicReviewSerializer,
     RegisterSerializer,
     SaleSerializer,
     UpdateSerializer,
     UserSerializer,
     WithdrawalSerializer,
+)
+from .ranks import (
+    claim_rank_reward,
+    daily_task_amount,
+    next_withdrawal_amount,
+    pay_daily_if_complete,
+    rank_label,
+    sync_seller_rank,
+    task_window,
 )
 from .services import new_tracking
 
@@ -61,30 +74,46 @@ def token_payload(user):
 def wallet_payload(user):
     wallet, _ = Wallet.objects.get_or_create(user=user)
     withdrawals = user.withdrawals.all()
+    entries = user.wallet_entries.all()[:30]
+    step = next_withdrawal_amount(user)
     return {
         'balance': str(wallet.balance),
         'total_earned': str(wallet.total_earned),
         'total_withdrawn': str(wallet.total_withdrawn),
         'reward': str(wallet.reward),
+        'next_withdrawal': str(step),
         'withdrawals': WithdrawalSerializer(withdrawals, many=True).data,
+        'entries': [
+            {'id': row.id, 'kind': row.kind, 'amount': str(row.amount), 'note': row.note, 'created_at': row.created_at}
+            for row in entries
+        ],
     }
 
 
 def task_payload(user):
+    from .models import TaskCheck
+    today = timezone.localdate()
+    open_period, days_left = task_window(user)
+    done_ids = set(TaskCheck.objects.filter(user=user, day=today).values_list('task_id', flat=True))
     tasks = Task.objects.filter(is_active=True)
-    done = {row.task_id: row for row in UserTask.objects.filter(user=user)}
     payload = []
     for task in tasks:
-        row = done.get(task.id)
         payload.append({
             'id': task.id,
+            'code': task.code,
             'title': task.title,
             'detail': task.detail,
-            'reward': str(task.reward),
-            'completed': bool(row and row.completed),
-            'completed_at': row.completed_at if row else None,
+            'completed': task.id in done_ids,
         })
-    return payload
+    paid = user.daily_payouts.filter(day=today).exists()
+    return {
+        'tasks': payload,
+        'daily_amount': str(daily_task_amount(user)),
+        'days_left': days_left,
+        'open': open_period,
+        'paid_today': paid,
+        'rank_label': rank_label(user.seller_rank),
+    }
 
 
 class HealthView(APIView):
@@ -129,6 +158,8 @@ class LoginView(APIView):
         user = authenticate(request, email=email, password=password)
         if user is None:
             return Response({'detail': 'Email or password is incorrect.'}, status=400)
+        sync_seller_rank(user)
+        user.refresh_from_db()
         return Response(token_payload(user))
 
 
@@ -136,6 +167,8 @@ class MeView(APIView):
     permission_classes = [IsAuthenticated]
 
     def get(self, request):
+        sync_seller_rank(request.user)
+        request.user.refresh_from_db()
         return Response(UserSerializer(request.user).data)
 
     def patch(self, request):
@@ -288,9 +321,9 @@ class WithdrawView(APIView):
             amount = Decimal(str(request.data.get('amount'))).quantize(Decimal('0.01'))
         except (InvalidOperation, TypeError):
             return Response({'detail': 'Enter a valid amount.'}, status=400)
-        floor = min_withdraw()
-        if amount < floor:
-            return Response({'detail': f'Minimum withdrawal is PKR {floor}.'}, status=400)
+        allowed = next_withdrawal_amount(request.user)
+        if amount != allowed:
+            return Response({'detail': f'Your next withdrawal must be exactly PKR {allowed}.'}, status=400)
         bank_name = (request.data.get('bank_name') or '').strip()
         account_title = (request.data.get('account_title') or '').strip()
         account_number = (request.data.get('account_number') or '').strip()
@@ -368,23 +401,33 @@ class TaskCompleteView(APIView):
         task = Task.objects.filter(pk=pk, is_active=True).first()
         if task is None:
             return Response({'detail': 'Task not found.'}, status=404)
+        open_period, _days = task_window(request.user)
+        if not open_period:
+            return Response({'detail': 'The 30-day task period has ended.'}, status=400)
+        today = timezone.localdate()
         with transaction.atomic():
-            row, _ = UserTask.objects.get_or_create(user=request.user, task=task)
-            if row.completed:
-                return Response({'detail': 'This task is already complete.'}, status=400)
-            row.completed = True
-            row.completed_at = timezone.now()
-            row.save()
-            wallet, _ = Wallet.objects.get_or_create(user=request.user)
-            wallet = Wallet.objects.select_for_update().get(pk=wallet.pk)
-            wallet.reward += task.reward
-            wallet.save(update_fields=['reward'])
-            Notification.objects.create(
-                user=request.user,
-                title='Task reward',
-                body=f'{task.title} added PKR {task.reward} to your ZarSar Reward.',
-            )
+            _, created = TaskCheck.objects.get_or_create(user=request.user, task=task, day=today)
+            if not created:
+                return Response({'detail': 'This task is already complete today.'}, status=400)
+            paid = pay_daily_if_complete(request.user, today)
+            if paid:
+                Notification.objects.create(
+                    user=request.user,
+                    title='Daily task earning',
+                    body=f'PKR {daily_task_amount(request.user)} was added to your wallet for today\'s tasks.',
+                )
         return Response(task_payload(request.user))
+
+
+class RankClaimView(APIView):
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request):
+        reward = claim_rank_reward(request.user)
+        if reward is None:
+            return Response({'detail': 'No gift is waiting.'}, status=400)
+        request.user.refresh_from_db()
+        return Response(UserSerializer(request.user).data)
 
 
 class CertificateListView(APIView):
@@ -393,6 +436,38 @@ class CertificateListView(APIView):
     def get(self, request):
         rows = Certificate.objects.filter(user=request.user)
         return Response(CertificateSerializer(rows, many=True).data)
+
+
+class ReviewListView(APIView):
+    permission_classes = [AllowAny]
+
+    def get(self, request):
+        rows = Review.objects.filter(status='approved').select_related('user')
+        return Response(PublicReviewSerializer(rows, many=True).data)
+
+
+class MyReviewView(APIView):
+    permission_classes = [IsAuthenticated, ApprovedOnly]
+
+    def get(self, request):
+        review = Review.objects.filter(user=request.user).first()
+        if review is None:
+            return Response({'review': None})
+        return Response({'review': MemberReviewSerializer(review).data})
+
+    def post(self, request):
+        existing = Review.objects.filter(user=request.user).first()
+        if existing and existing.status == 'approved':
+            return Response({'detail': 'Your review is already live.'}, status=400)
+        if existing and existing.status == 'pending':
+            return Response({'detail': 'Your review is waiting for house approval.'}, status=400)
+        if existing:
+            serializer = MemberReviewSerializer(existing, data=request.data)
+        else:
+            serializer = MemberReviewSerializer(data=request.data)
+        serializer.is_valid(raise_exception=True)
+        review = serializer.save(user=request.user, status='pending', status_note='')
+        return Response({'review': MemberReviewSerializer(review).data}, status=201)
 
 
 class NotificationListView(APIView):

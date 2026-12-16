@@ -7,6 +7,7 @@ from .models import (
     Notification,
     Order,
     Product,
+    Review,
     Sale,
     User,
     Wallet,
@@ -68,6 +69,8 @@ class ProductSerializer(serializers.ModelSerializer):
 class UserSerializer(serializers.ModelSerializer):
     tier = ProductSerializer(source='selected_tier', read_only=True)
     unread_count = serializers.SerializerMethodField()
+    rank = serializers.SerializerMethodField()
+    pending_gift = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -75,11 +78,19 @@ class UserSerializer(serializers.ModelSerializer):
             'id', 'full_name', 'email', 'phone', 'address', 'city',
             'referral_code', 'account_status', 'status_note',
             'notify_orders', 'notify_wallet', 'tier', 'unread_count',
-            'is_staff',
+            'is_staff', 'seller_rank', 'rank', 'pending_gift',
         ]
 
     def get_unread_count(self, obj):
         return obj.notifications.filter(is_read=False).count()
+
+    def get_rank(self, obj):
+        from .ranks import rank_progress
+        return rank_progress(obj)
+
+    def get_pending_gift(self, obj):
+        from .ranks import pending_gift
+        return pending_gift(obj)
 
 
 class UpdateSerializer(serializers.ModelSerializer):
@@ -249,6 +260,42 @@ class CertificateSerializer(serializers.ModelSerializer):
     class Meta:
         model = Certificate
         fields = ['id', 'holder_name', 'title', 'citation', 'issued_on', 'serial']
+
+
+class PublicReviewSerializer(serializers.ModelSerializer):
+    member_name = serializers.SerializerMethodField()
+    city = serializers.CharField(source='user.city', read_only=True)
+
+    class Meta:
+        model = Review
+        fields = ['id', 'member_name', 'city', 'rating', 'body', 'created_at']
+
+    def get_member_name(self, obj):
+        name = (obj.user.full_name or '').strip()
+        if name:
+            parts = name.split()
+            return parts[0] if len(parts) == 1 else f'{parts[0]} {parts[-1][:1]}.'
+        return 'Member'
+
+
+class MemberReviewSerializer(serializers.ModelSerializer):
+    class Meta:
+        model = Review
+        fields = ['id', 'rating', 'body', 'status', 'status_note', 'created_at', 'updated_at']
+        read_only_fields = ['status', 'status_note', 'created_at', 'updated_at']
+
+    def validate_rating(self, value):
+        if value < 1 or value > 5:
+            raise serializers.ValidationError('Choose a rating from 1 to 5.')
+        return value
+
+    def validate_body(self, value):
+        value = (value or '').strip()
+        if len(value) < 12:
+            raise serializers.ValidationError('Write a short review of at least a sentence.')
+        if len(value) > 800:
+            raise serializers.ValidationError('Keep the review under 800 characters.')
+        return value
 
 
 class NotificationSerializer(serializers.ModelSerializer):

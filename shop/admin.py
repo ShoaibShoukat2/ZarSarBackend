@@ -9,6 +9,7 @@ from .models import (
     ParcelDelivery,
     Payment,
     Product,
+    Review,
     Sale,
     Task,
     User,
@@ -113,7 +114,7 @@ class UserAdmin(admin.ModelAdmin):
 
 @admin.register(Product)
 class ProductAdmin(admin.ModelAdmin):
-    list_display = ('name', 'volume_ml', 'price', 'is_active', 'sort_order')
+    list_display = ('name', 'volume_ml', 'price', 'stock_qty', 'is_active', 'sort_order')
     prepopulated_fields = {'slug': ('name',)}
     search_fields = ('name',)
 
@@ -199,6 +200,13 @@ class TaskAdmin(admin.ModelAdmin):
 class UserTaskAdmin(admin.ModelAdmin):
     list_display = ('user', 'task', 'completed', 'completed_at')
     list_filter = ('completed',)
+
+
+@admin.register(Review)
+class ReviewAdmin(admin.ModelAdmin):
+    list_display = ('user', 'rating', 'status', 'created_at')
+    list_filter = ('status', 'rating')
+    search_fields = ('user__email', 'user__full_name', 'body')
 
 
 @admin.register(Certificate)
