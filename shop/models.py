@@ -119,6 +119,7 @@ class User(AbstractUser):
     notify_wallet = models.BooleanField(default=True)
     approved_at = models.DateTimeField(null=True, blank=True)
     seller_rank = models.CharField(max_length=20, default='bronze')
+    photo = models.ImageField(upload_to='avatars/', blank=True)
     parcel_tracking_id = models.CharField(max_length=40, blank=True)
     courier = models.CharField(max_length=20, choices=Courier.choices, blank=True)
     parcel_status = models.CharField(max_length=40, blank=True)

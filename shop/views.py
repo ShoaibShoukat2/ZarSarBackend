@@ -163,6 +163,27 @@ class LoginView(APIView):
         return Response(token_payload(user))
 
 
+class PhotoView(APIView):
+    permission_classes = [IsAuthenticated]
+    parser_classes = [MultiPartParser, FormParser]
+
+    def post(self, request):
+        photo = request.FILES.get('photo')
+        if photo is None:
+            return Response({'detail': 'Choose a photo.'}, status=400)
+        if photo.size > 5 * 1024 * 1024:
+            return Response({'detail': 'Photo must be under 5MB.'}, status=400)
+        allowed = {'image/jpeg', 'image/jpg', 'image/pjpeg', 'image/png', 'image/webp'}
+        if getattr(photo, 'content_type', '') not in allowed:
+            return Response({'detail': 'Use a JPG, PNG, or WEBP photo.'}, status=400)
+        user = request.user
+        if user.photo:
+            user.photo.delete(save=False)
+        user.photo = photo
+        user.save(update_fields=['photo'])
+        return Response(UserSerializer(user).data)
+
+
 class MeView(APIView):
     permission_classes = [IsAuthenticated]
 

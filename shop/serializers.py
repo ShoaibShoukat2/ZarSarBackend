@@ -71,6 +71,7 @@ class UserSerializer(serializers.ModelSerializer):
     unread_count = serializers.SerializerMethodField()
     rank = serializers.SerializerMethodField()
     pending_gift = serializers.SerializerMethodField()
+    photo = serializers.SerializerMethodField()
 
     class Meta:
         model = User
@@ -78,7 +79,7 @@ class UserSerializer(serializers.ModelSerializer):
             'id', 'full_name', 'email', 'phone', 'address', 'city',
             'referral_code', 'account_status', 'status_note',
             'notify_orders', 'notify_wallet', 'tier', 'unread_count',
-            'is_staff', 'seller_rank', 'rank', 'pending_gift',
+            'is_staff', 'seller_rank', 'rank', 'pending_gift', 'photo',
         ]
 
     def get_unread_count(self, obj):
@@ -91,6 +92,11 @@ class UserSerializer(serializers.ModelSerializer):
     def get_pending_gift(self, obj):
         from .ranks import pending_gift
         return pending_gift(obj)
+
+    def get_photo(self, obj):
+        if not obj.photo:
+            return ''
+        return obj.photo.url
 
 
 class UpdateSerializer(serializers.ModelSerializer):
