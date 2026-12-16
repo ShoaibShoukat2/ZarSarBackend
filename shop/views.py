@@ -471,19 +471,18 @@ class MyReviewView(APIView):
     permission_classes = [IsAuthenticated, ApprovedOnly]
 
     def get(self, request):
-        review = Review.objects.filter(user=request.user).first()
+        review = (
+            Review.objects.filter(user=request.user, status='pending').order_by('-id').first()
+            or Review.objects.filter(user=request.user).order_by('-id').first()
+        )
         if review is None:
             return Response({'review': None})
         return Response({'review': MemberReviewSerializer(review).data})
 
     def post(self, request):
-        existing = Review.objects.filter(user=request.user).first()
-        if existing and existing.status == 'approved':
-            return Response({'detail': 'Your review is already live.'}, status=400)
-        if existing and existing.status == 'pending':
-            return Response({'detail': 'Your review is waiting for house approval.'}, status=400)
-        if existing:
-            serializer = MemberReviewSerializer(existing, data=request.data)
+        pending = Review.objects.filter(user=request.user, status='pending').order_by('-id').first()
+        if pending:
+            serializer = MemberReviewSerializer(pending, data=request.data)
         else:
             serializer = MemberReviewSerializer(data=request.data)
         serializer.is_valid(raise_exception=True)

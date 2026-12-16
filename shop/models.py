@@ -446,7 +446,7 @@ class ReviewStatus(models.TextChoices):
 
 
 class Review(models.Model):
-    user = models.OneToOneField(User, on_delete=models.CASCADE, related_name='review')
+    user = models.ForeignKey(User, on_delete=models.CASCADE, related_name='reviews')
     rating = models.PositiveSmallIntegerField()
     body = models.TextField()
     status = models.CharField(max_length=20, choices=ReviewStatus.choices, default=ReviewStatus.PENDING)

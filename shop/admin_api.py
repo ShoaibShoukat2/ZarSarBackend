@@ -148,6 +148,9 @@ class AdminMemberSerializer(serializers.ModelSerializer):
                 'Account update',
                 f'Your house account is now {labels.get(instance.account_status, instance.account_status)}.',
             )
+            if instance.account_status == 'approved' and previous_status != 'approved':
+                from .services import take_member_bottle
+                take_member_bottle(instance)
         return instance
 
 
@@ -692,6 +695,19 @@ class AdminReviewSerializer(serializers.ModelSerializer):
         ]
         read_only_fields = ['created_at', 'updated_at']
 
+    def validate_rating(self, value):
+        if value < 1 or value > 5:
+            raise serializers.ValidationError('Choose a rating from 1 to 5.')
+        return value
+
+    def validate_body(self, value):
+        value = (value or '').strip()
+        if len(value) < 2:
+            raise serializers.ValidationError('Write the review.')
+        if len(value) > 800:
+            raise serializers.ValidationError('Keep the review under 800 characters.')
+        return value
+
 
 class AdminReviewView(CrudView):
     model = Review
@@ -705,6 +721,10 @@ class AdminReviewApproveView(APIView):
 
     def post(self, request, pk):
         review = get_object_or_404(Review.objects.select_related('user'), pk=pk)
+        Review.objects.filter(user=review.user, status='approved').exclude(pk=review.pk).update(
+            status='rejected',
+            status_note='Replaced by a newer review.',
+        )
         review.status = 'approved'
         review.status_note = ''
         review.save(update_fields=['status', 'status_note', 'updated_at'])

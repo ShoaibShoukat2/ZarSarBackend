@@ -181,6 +181,23 @@ def credit_sale_wallet(sale, previous=None):
     wallet.save(update_fields=['balance', 'total_earned'])
 
 
+@transaction.atomic
+def take_member_bottle(user):
+    """Remove one bottle when a member is approved. A later approval does not take it again."""
+    orders = list(Order.objects.select_for_update().filter(user=user).order_by('-created_at'))
+    order = next((item for item in orders if not item.stock_taken), None)
+    if order is None and orders:
+        return
+    product_id = order.product_id if order is not None else user.selected_tier_id
+    product = Product.objects.select_for_update().filter(pk=product_id).first() if product_id else None
+    if product is not None and product.stock_qty > 0:
+        product.stock_qty -= 1
+        product.save(update_fields=['stock_qty'])
+    if order is not None:
+        order.stock_taken = True
+        order.save(update_fields=['stock_taken'])
+
+
 def sync_order_stock(order):
     product = Product.objects.select_for_update().filter(pk=order.product_id).first()
     if product is None:
