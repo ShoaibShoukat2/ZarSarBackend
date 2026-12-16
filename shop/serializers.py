@@ -270,11 +270,17 @@ class CertificateSerializer(serializers.ModelSerializer):
 
 class PublicReviewSerializer(serializers.ModelSerializer):
     member_name = serializers.SerializerMethodField()
+    photo = serializers.SerializerMethodField()
     city = serializers.CharField(source='user.city', read_only=True)
 
     class Meta:
         model = Review
-        fields = ['id', 'member_name', 'city', 'rating', 'body', 'created_at']
+        fields = ['id', 'member_name', 'photo', 'city', 'rating', 'body', 'created_at']
+
+    def get_photo(self, obj):
+        if not obj.user.photo:
+            return ''
+        return obj.user.photo.url
 
     def get_member_name(self, obj):
         name = (obj.user.full_name or '').strip()
