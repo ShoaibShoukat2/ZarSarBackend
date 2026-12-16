@@ -43,6 +43,7 @@ class Courier(models.TextChoices):
     TRAX = 'trax', 'Trax'
     MP = 'mp', 'M&P'
     DAEWOO = 'daewoo', 'Daewoo Fastex'
+    POST = 'post', 'Post Office'
 
 
 class MemberManager(BaseUserManager):

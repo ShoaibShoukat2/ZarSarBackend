@@ -30,6 +30,7 @@ TRACKING_PAGES = {
     Courier.TRAX: 'https://sonic.pk/tracking?tracking_number={id}',
     Courier.MP: 'https://www.mulphilog.com/tracking?consignment={id}',
     Courier.DAEWOO: 'https://fastex.com.pk/tracking?cn={id}',
+    Courier.POST: 'https://ep.gov.pk/track.xhtml',
 }
 
 ORDER_TARGET = {
