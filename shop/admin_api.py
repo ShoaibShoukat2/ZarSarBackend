@@ -303,7 +303,7 @@ class AdminTaskSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Task
-        fields = ['id', 'code', 'title', 'detail', 'reward', 'sort_order', 'is_active', 'completions']
+        fields = ['id', 'code', 'title', 'detail', 'link', 'reward', 'sort_order', 'is_active', 'completions']
         extra_kwargs = {'code': {'required': False, 'allow_blank': True}}
 
     def get_completions(self, obj):

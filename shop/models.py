@@ -368,6 +368,7 @@ class Task(models.Model):
     code = models.SlugField(unique=True)
     title = models.CharField(max_length=120)
     detail = models.TextField()
+    link = models.URLField(max_length=500, blank=True, default='')
     reward = models.DecimalField(max_digits=10, decimal_places=2, default=Decimal('0.00'))
     sort_order = models.PositiveIntegerField(default=0)
     is_active = models.BooleanField(default=True)

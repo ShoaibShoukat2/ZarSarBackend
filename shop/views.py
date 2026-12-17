@@ -103,6 +103,7 @@ def task_payload(user):
             'code': task.code,
             'title': task.title,
             'detail': task.detail,
+            'link': task.link or '',
             'completed': task.id in done_ids,
         })
     paid = user.daily_payouts.filter(day=today).exists()
