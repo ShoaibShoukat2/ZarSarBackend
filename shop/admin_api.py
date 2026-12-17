@@ -358,7 +358,7 @@ class AdminCompanySerializer(serializers.ModelSerializer):
             'signup_kicker', 'signup_title', 'signup_text',
             'payment_kicker', 'payment_title', 'payment_text',
             'about_intro', 'about_network', 'step_transfer', 'step_dispatch',
-            'bank_name', 'account_number', 'account_holder', 'whatsapp',
+            'bank_name', 'account_number', 'account_holder', 'whatsapp', 'gmail',
             'commission_rate', 'min_withdraw',
             'postex_token', 'tcs_token', 'leopards_api_key', 'leopards_api_password', 'trax_api_key',
         ]

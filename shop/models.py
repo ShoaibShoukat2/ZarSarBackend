@@ -190,6 +190,7 @@ class CompanySettings(models.Model):
     account_number = models.CharField(max_length=60, default='0042-7900154321')
     account_holder = models.CharField(max_length=120, default='ZarSar Scent & Network')
     whatsapp = models.CharField(max_length=20, default='923001234567')
+    gmail = models.EmailField(max_length=254, blank=True, default='')
     commission_rate = models.DecimalField(
         max_digits=5,
         decimal_places=2,
@@ -243,6 +244,7 @@ class CompanySettings(models.Model):
             'account_number': self.account_number,
             'account_holder': self.account_holder,
             'whatsapp': self.whatsapp,
+            'gmail': self.gmail,
             'commission_rate': str(self.commission_rate),
             'min_withdraw': str(self.min_withdraw),
         }
