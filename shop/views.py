@@ -400,10 +400,11 @@ class SaleListView(APIView):
     permission_classes = [ApprovedOnly]
 
     def get(self, request):
+        from django.db.models import Sum
         sales = Sale.objects.filter(seller=request.user)
-        wallet, _ = Wallet.objects.get_or_create(user=request.user)
+        total_commission = sales.aggregate(total=Sum('commission'))['total'] or Decimal('0.00')
         return Response({
-            'total_earned': str(wallet.total_earned),
+            'total_earned': str(total_commission),
             'count': sales.count(),
             'results': SaleSerializer(sales, many=True).data,
         })
